@@ -1,0 +1,107 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Harbor. Секреты называются NEXUS_* исторически — реестр давно переключен
+  # на Harbor, имена остались от предшественника.
+  HARBOR_PROJECT: khorost-space
+
+jobs:
+  check:
+    runs-on: [self-hosted, Linux]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # На self-hosted раннере HOME не задан, и Go не может вычислить GOPATH.
+      # Всё окружение Go пинится в runner temp — заодно кэш не течёт между
+      # job'ами через общий домашний каталог.
+      - name: Pin Go env to runner temp
+        run: |
+          echo "HOME=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+          echo "GOPATH=${RUNNER_TEMP}/go" >> "$GITHUB_ENV"
+          echo "GOBIN=${RUNNER_TEMP}/go/bin" >> "$GITHUB_ENV"
+          echo "GOCACHE=${RUNNER_TEMP}/go-cache" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=${RUNNER_TEMP}/go-modcache" >> "$GITHUB_ENV"
+          echo "${RUNNER_TEMP}/go/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Незаформатированные файлы:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: build
+        run: go build ./...
+
+      - name: test
+        run: go test ./...
+
+      - name: golangci-lint
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          golangci-lint run ./...
+
+  build:
+    needs: [check]
+    if: github.event_name == 'push'
+    runs-on: [self-hosted, Linux]
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # docker login пишет конфиг в $HOME/.docker — без HOME он не сработает.
+      - name: Pin HOME to runner temp
+        run: echo "HOME=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - id: meta
+        run: |
+          COMMIT=${GITHUB_SHA::8}
+          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "0.0.0")
+          LATEST_TAG=${LATEST_TAG#v}
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "version=${LATEST_TAG}-${COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        run: |
+          DOCKER_BUILDKIT=1 docker build \
+            --build-arg VERSION=${{ steps.meta.outputs.version }} \
+            --build-arg COMMIT=${{ steps.meta.outputs.commit }} \
+            -t vega-0:${{ steps.meta.outputs.version }} .
+
+      - name: Push to Harbor
+        run: |
+          IMAGE="${{ secrets.NEXUS_URL }}/${HARBOR_PROJECT}/vega-0"
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          echo "${{ secrets.NEXUS_PASSWORD }}" | docker login "${{ secrets.NEXUS_URL }}" \
+            -u "${{ secrets.NEXUS_USERNAME }}" --password-stdin
+
+          # Неизменяемый тег есть всегда: по нему образ находится однозначно и
+          # спустя год. Подвижный latest добавляется поверх него.
+          docker tag vega-0:$VERSION "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
+          docker tag vega-0:$VERSION "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+
+          echo "Опубликован $IMAGE:$VERSION"
