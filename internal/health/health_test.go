@@ -14,7 +14,7 @@ import (
 func do(t *testing.T, h http.Handler, path string) int {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
 	return rec.Code
 }
 
@@ -48,7 +48,7 @@ func TestReadyzReflectsReadiness(t *testing.T) {
 // открывать соединения к серверу, который ещё только собирается запуститься.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("не удалось занять свободный порт: %v", err)
 	}
@@ -67,7 +67,7 @@ func freeAddr(t *testing.T) string {
 func waitListening(t *testing.T, addr string, deadline time.Time) {
 	t.Helper()
 	for {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		conn, err := (&net.Dialer{Timeout: 50 * time.Millisecond}).DialContext(context.Background(), "tcp", addr)
 		if err == nil {
 			_ = conn.Close()
 			return
@@ -105,11 +105,11 @@ func TestRunShutsDownPromptlyOnContextCancel(t *testing.T) {
 
 	waitListening(t, addr, time.Now().Add(2*time.Second))
 
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(context.Background(), "tcp", addr)
 	if err != nil {
 		t.Fatalf("не удалось открыть удерживающее соединение: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	cancel()
 
@@ -118,6 +118,7 @@ func TestRunShutsDownPromptlyOnContextCancel(t *testing.T) {
 	// удерживающего соединения: она даёт Shutdown время войти в цикл
 	// ожидания и убедиться, что соединение ещё живо, прежде чем тест его
 	// отпустит.
+	// Это запас чувствительности теста к мутации в Shutdown, а не произвольная задержка: закрой соединение раньше — и тест перестанет ловить ошибку.
 	time.Sleep(50 * time.Millisecond)
 	_ = conn.Close()
 
