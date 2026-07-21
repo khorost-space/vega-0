@@ -8,6 +8,7 @@ package health
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -37,10 +38,11 @@ func Handler(ready func() bool) http.Handler {
 type Server struct {
 	srv             *http.Server
 	shutdownTimeout time.Duration
+	log             *slog.Logger
 }
 
 // NewServer собирает сервер проб.
-func NewServer(addr string, ready func() bool, shutdownTimeout time.Duration) *Server {
+func NewServer(addr string, ready func() bool, shutdownTimeout time.Duration, log *slog.Logger) *Server {
 	return &Server{
 		srv: &http.Server{
 			Addr:    addr,
@@ -51,6 +53,7 @@ func NewServer(addr string, ready func() bool, shutdownTimeout time.Duration) *S
 			ReadHeaderTimeout: 5 * time.Second,
 		},
 		shutdownTimeout: shutdownTimeout,
+		log:             log,
 	}
 }
 
@@ -67,12 +70,24 @@ func (s *Server) Run(ctx context.Context) error {
 
 	select {
 	case err := <-errCh:
+		// Ошибка ListenAndServe (например, порт занят) — это отказ старта:
+		// проба так и не поднялась, и его обязаны увидеть — процесс должен
+		// упасть с ненулевым кодом.
 		return err
 	case <-ctx.Done():
 		// Свой контекст: родительский уже отменён, и Shutdown с ним завершился
 		// бы мгновенно, не дав закрыть соединения.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 		defer cancel()
-		return s.srv.Shutdown(shutdownCtx)
+		if err := s.srv.Shutdown(shutdownCtx); err != nil {
+			// Ошибка Shutdown (не уложились в shutdownTimeout) — это не
+			// отказ старта, а неполное дренирование при плановой остановке.
+			// Под в этот момент уже терминируется Kubernetes: ненулевой код
+			// выхода здесь означал бы, что штатное завершение помечается как
+			// сбой контейнера. Инвариант проекта — процесс падает с
+			// ненулевым кодом только на ошибке конфигурации при старте.
+			s.log.Warn("сервер проб не уложился в таймаут остановки", "err", err)
+		}
+		return nil
 	}
 }

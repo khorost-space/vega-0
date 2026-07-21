@@ -28,9 +28,14 @@ var (
 	commit  = "none"
 )
 
-// httpTimeout меньше интервала удара: зависший запрос обязан оборваться до
-// того, как подойдёт следующий такт, иначе отправки начнут накладываться.
-const httpTimeout = 10 * time.Second
+// httpTimeout выводится из интервала удара, а не задаётся константой: при
+// умолчании 15 с это прежние 10 с, но при малом интервале (например, 2 с в
+// живой проверке из README) фиксированные 10 с растянулись бы впятеро дольше
+// самого такта, и отправки начали бы накладываться друг на друга. Запрос
+// обязан оборваться до следующего такта — отсюда две трети интервала.
+func httpTimeout(interval time.Duration) time.Duration {
+	return interval * 2 / 3
+}
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -61,14 +66,14 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	sender := heartbeat.NewHTTPSender(
-		&http.Client{Timeout: httpTimeout},
+		&http.Client{Timeout: httpTimeout(cfg.Interval)},
 		cfg.GatewayURL, cfg.TokenPath, cfg.ReleaseDigest,
 	)
 	// Замыкание, а не метод-значение time.Now.UTC: у последнего receiver
 	// вычисляется один раз при связывании, и время застыло бы на моменте
 	// старта процесса.
 	loop := heartbeat.NewLoop(sender, cfg.Interval, func() time.Time { return time.Now().UTC() }, log)
-	srv := health.NewServer(cfg.HTTPAddr, loop.Ready, 5*time.Second)
+	srv := health.NewServer(cfg.HTTPAddr, loop.Ready, 5*time.Second, log)
 
 	// Оба обязательны: аппарат без проб не пройдёт readiness, аппарат без
 	// цикла не подаёт признаков жизни. Первый отказавший останавливает
