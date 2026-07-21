@@ -22,8 +22,10 @@ type Sender interface {
 	Send(ctx context.Context, now time.Time) error
 }
 
-// maxErrorBody ограничивает чтение тела ответа при отказе. Тело Gateway
-// минимально по ADR-0018, но доверять размеру ответа снаружи незачем.
+// maxErrorBody ограничивает, сколько байт тела ответа при отказе попадает в
+// текст ошибки. Тело Gateway минимально по ADR-0018, но доверять размеру
+// ответа снаружи незачем; остаток тела дочитывается в io.Discard, чтобы
+// соединение вернулось в пул.
 const maxErrorBody = 4 << 10
 
 // HTTPSender шлёт сигнал по HTTP.
@@ -101,12 +103,14 @@ func (s *HTTPSender) Send(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("отправить сигнал: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// Тело дочитывается, чтобы соединение вернулось в пул, а не рвалось на
-	// каждом ударе.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
+	// Читаем начало тела в snippet — оно попадёт в текст ошибки при отказе, —
+	// а остаток сливаем в io.Discard, чтобы соединение вернулось в пул, а не
+	// рвалось на каждом ударе.
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("gateway ответил %d", resp.StatusCode)
+		return fmt.Errorf("gateway ответил %d: %s", resp.StatusCode, bytes.TrimSpace(snippet))
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +168,30 @@ func TestSendNon2xxIsError(t *testing.T) {
 				t.Fatalf("код %d принят как успех", status)
 			}
 		})
+	}
+}
+
+// Тело отказа Gateway почти наверняка объясняет причину (неизвестная
+// привязка, несовпадение audience) — она нужна тому, кто отлаживает первый
+// сигнал, и обязана попасть в текст ошибки, а не уйти в io.Discard целиком.
+func TestSendErrorIncludesGatewayBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unknown binding"))
+	}))
+	t.Cleanup(srv.Close)
+	path := tokenFile(t, "tok-1")
+
+	sender := heartbeat.NewHTTPSender(srv.Client(), srv.URL, path, testDigest)
+	err := sender.Send(context.Background(), time.Now())
+	if err == nil {
+		t.Fatal("код 401 принят как успех")
+	}
+	if !strings.Contains(err.Error(), "401") {
+		t.Errorf("ошибка = %q, ожидался код 401", err.Error())
+	}
+	if !strings.Contains(err.Error(), "unknown binding") {
+		t.Errorf("ошибка = %q, ожидалось тело ответа Gateway (unknown binding)", err.Error())
 	}
 }
 
